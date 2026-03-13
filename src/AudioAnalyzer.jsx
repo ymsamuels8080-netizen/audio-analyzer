@@ -97,36 +97,43 @@ function buildEnergyProfile(ch, sr) {
   return segs.map(s=>({t:s.t,e:parseFloat((s.e/max).toFixed(2))}));
 }
 
-// ── Claude interpretation ─────────────────────────────────────────────────────
-async function analyzeWithClaude(file, apiKey, onProgress) {
+// ── Ollama interpretation ─────────────────────────────────────────────────────
+async function analyzeWithOllama(file, model, onProgress) {
   const { bpm, key, energy, duration } = await extractFeatures(file, onProgress);
-  onProgress("Asking Claude to interpret the data…");
-  const prompt = `You are an expert music analyst. Based on the following extracted audio features, return ONLY a raw JSON object (no markdown fences, no explanation) with this exact structure:
-{"bpm":<integer>,"key":"<e.g. A Minor>","tempo":"<e.g. Moderate>","timeSignature":"<e.g. 4/4>","genre":"<best guess>","energy":"<Low|Medium|High>","sections":[{"label":"<e.g. Intro>","startTime":<seconds>,"endTime":<seconds>,"description":"<1 sentence>"}],"notes":"<1-2 sentences>"}
+  onProgress("Asking Ollama to interpret the data…");
+  const totalSecs = Math.round(duration);
+  const prompt = `You are an expert music analyst. Return ONLY a raw JSON object — no markdown, no explanation, no extra text.
+
+JSON structure:
+{"bpm":<integer>,"key":"<e.g. A Minor>","tempo":"<e.g. Moderate>","timeSignature":"<e.g. 4/4>","genre":"<best guess>","energy":"<Low|Medium|High>","sections":[{"label":"<e.g. Intro 1>","startTime":<seconds>,"endTime":<seconds>,"description":"<1 sentence>"}],"notes":"<1-2 sentences>"}
+
+RULES:
+1. sections MUST collectively span 0 to ${totalSecs} with no gaps and no overlaps.
+2. The last section's endTime MUST equal ${totalSecs}.
+3. You MUST produce between 4 and 10 sections (never just one).
+4. Use the energy curve to find boundaries: a big rise or drop = new section.
+5. Typical structure: Intro → Verse → Pre-Chorus → Chorus → Verse → Chorus → Bridge → Outro (adapt as needed).
+
 Audio features:
 - File: ${file.name}
-- Duration: ${Math.round(duration)}s
+- Duration: ${totalSecs}s
 - Measured BPM: ${bpm ?? "unclear"}
 - Detected key: ${key}
-- Normalised energy profile (every 4s, 0=quiet 1=peak): ${JSON.stringify(energy)}
-Use the energy curve to infer structure. Cover every second, no gaps.`;
-  const res = await fetch("https://api.anthropic.com/v1/messages", {
+- Energy profile (one reading every 4 s, 0=silence 1=peak): ${JSON.stringify(energy)}
+
+Think step by step: find the energy transitions, map them to section boundaries, then emit the JSON.`;
+  const res = await fetch("http://localhost:11434/api/chat", {
     method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "x-api-key": apiKey,
-      "anthropic-version": "2023-06-01",
-      "anthropic-dangerous-direct-browser-access": "true",
-    },
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
-      model: "claude-sonnet-4-6-20250514",
-      max_tokens: 1000,
+      model,
+      stream: false,
       messages: [{ role: "user", content: prompt }],
     }),
   });
-  if (!res.ok) { const err=await res.json().catch(()=>({})); throw new Error(err?.error?.message||`API error ${res.status}`); }
+  if (!res.ok) { const err=await res.json().catch(()=>({})); throw new Error(err?.error||`Ollama error ${res.status}`); }
   const data = await res.json();
-  const text = data.content?.find(b=>b.type==="text")?.text||"";
+  const text = data.message?.content || "";
   return JSON.parse(text.replace(/```json|```/g,"").trim());
 }
 
@@ -214,22 +221,17 @@ async function downloadPDF(result, fileName) {
 }
 
 // ── UI Components ─────────────────────────────────────────────────────────────
-function ApiKeyInput({ apiKey, onChange }) {
-  const [show, setShow] = useState(false);
+function ModelInput({ model, onChange }) {
   return (
     <div style={{display:"flex",alignItems:"center",gap:10,padding:"14px 18px",background:"rgba(255,255,255,0.03)",border:"1px solid rgba(255,255,255,0.09)",borderRadius:14}}>
-      <span style={{color:"#64748b",fontSize:11,fontFamily:"'Space Mono',monospace",letterSpacing:1,textTransform:"uppercase",whiteSpace:"nowrap"}}>API Key</span>
+      <span style={{color:"#64748b",fontSize:11,fontFamily:"'Space Mono',monospace",letterSpacing:1,textTransform:"uppercase",whiteSpace:"nowrap"}}>Ollama Model</span>
       <input
-        type={show ? "text" : "password"}
-        placeholder="sk-ant-…"
-        value={apiKey}
+        type="text"
+        placeholder="llama3.2"
+        value={model}
         onChange={e => onChange(e.target.value)}
         style={{flex:1,background:"rgba(255,255,255,0.05)",border:"1px solid rgba(255,255,255,0.1)",borderRadius:8,color:"#e2e8f0",fontFamily:"'Space Mono',monospace",fontSize:12,padding:"8px 12px",outline:"none"}}
       />
-      <button onClick={() => setShow(s => !s)}
-        style={{background:"none",border:"none",color:"#64748b",cursor:"pointer",fontSize:16,padding:"0 4px"}}>
-        {show ? "🙈" : "👁"}
-      </button>
     </div>
   );
 }
@@ -242,21 +244,25 @@ function StatCard({ label, value, sub }) {
     </div>
   );
 }
-function SectionTimeline({ sections, duration }) {
+function SectionTimeline({ sections, duration, onSeek }) {
   if (!sections?.length) return null;
   return (
     <div>
       <div style={{display:"flex",height:14,borderRadius:7,overflow:"hidden",marginBottom:16}}>
         {sections.map((s,i) => {
           const w = duration ? ((s.endTime-s.startTime)/duration)*100 : 100/sections.length;
-          return <div key={i} title={`${s.label}: ${formatTime(s.startTime)}–${formatTime(s.endTime)}`}
-            style={{width:`${w}%`,background:sectionColor(s.label),opacity:0.85,cursor:"default",transition:"opacity .2s"}}
+          return <div key={i} title={`${s.label}: ${formatTime(s.startTime)}–${formatTime(s.endTime)} · click to play`}
+            onClick={() => onSeek(s.startTime)}
+            style={{width:`${w}%`,background:sectionColor(s.label),opacity:0.85,cursor:"pointer",transition:"opacity .2s"}}
             onMouseEnter={e=>e.target.style.opacity=1} onMouseLeave={e=>e.target.style.opacity=0.85} />;
         })}
       </div>
       <div style={{display:"flex",flexWrap:"wrap",gap:10}}>
         {sections.map((s,i) => (
-          <div key={i} style={{display:"flex",alignItems:"flex-start",gap:8,background:"rgba(255,255,255,0.04)",border:"1px solid rgba(255,255,255,0.08)",borderRadius:10,padding:"10px 14px",flex:"1 1 160px",minWidth:160}}>
+          <div key={i} onClick={() => onSeek(s.startTime)}
+            style={{display:"flex",alignItems:"flex-start",gap:8,background:"rgba(255,255,255,0.04)",border:"1px solid rgba(255,255,255,0.08)",borderRadius:10,padding:"10px 14px",flex:"1 1 160px",minWidth:160,cursor:"pointer",transition:"background .15s"}}
+            onMouseEnter={e=>e.currentTarget.style.background="rgba(255,255,255,0.08)"}
+            onMouseLeave={e=>e.currentTarget.style.background="rgba(255,255,255,0.04)"}>
             <div style={{width:10,height:10,borderRadius:"50%",background:sectionColor(s.label),marginTop:3,flexShrink:0}} />
             <div>
               <div style={{color:"#e2e8f0",fontWeight:600,fontFamily:"'Syne',sans-serif",fontSize:14}}>{s.label}</div>
@@ -311,10 +317,10 @@ function AboutModal({ onClose }) {
         <div style={{fontFamily:"'Syne',sans-serif",fontSize:22,fontWeight:800,color:"#f1f5f9",marginBottom:4}}>Audio Analyzer</div>
         <div style={{fontFamily:"'Space Mono',monospace",fontSize:12,color:"#a78bfa",marginBottom:20,letterSpacing:1}}>v{VERSION}</div>
         <div style={{color:"#64748b",fontSize:12,lineHeight:1.7,fontFamily:"'Space Mono',monospace",marginBottom:24}}>
-          Detects BPM, key, tempo and song structure using the Web Audio API and Claude AI. Supports MP3, WAV, M4A, FLAC and OGG.
+          Detects BPM, key, tempo and song structure using the Web Audio API and Ollama. Supports MP3, WAV, M4A, FLAC and OGG.
         </div>
         <div style={{borderTop:"1px solid rgba(255,255,255,0.07)",paddingTop:16,display:"flex",flexDirection:"column",gap:6}}>
-          {[["BPM Detection","Energy-based onset analysis"],["Key Detection","Krumhansl-Schmuckler profiles"],["Structure Mapping","Claude AI interpretation"],["Export","Markdown, Word, PDF"]].map(([f,d])=>(
+          {[["BPM Detection","Energy-based onset analysis"],["Key Detection","Krumhansl-Schmuckler profiles"],["Structure Mapping","Ollama AI interpretation"],["Export","Markdown, Word, PDF"]].map(([f,d])=>(
             <div key={f} style={{display:"flex",justifyContent:"space-between",fontSize:11,fontFamily:"'Space Mono',monospace"}}>
               <span style={{color:"#94a3b8"}}>{f}</span><span style={{color:"#475569"}}>{d}</span>
             </div>
@@ -330,7 +336,7 @@ function AboutModal({ onClose }) {
 
 // ── Main ──────────────────────────────────────────────────────────────────────
 export default function AudioAnalyzer() {
-  const [apiKey, setApiKey] = useState("");
+  const [model, setModel] = useState("llama3.2");
   const [file, setFile] = useState(null);
   const [audioUrl, setAudioUrl] = useState(null);
   const [isPlaying, setIsPlaying] = useState(false);
@@ -358,11 +364,17 @@ export default function AudioAnalyzer() {
     if (isPlaying) { audioRef.current.pause(); setIsPlaying(false); }
     else { audioRef.current.play(); setIsPlaying(true); }
   };
+  const handleSeek = (startTime) => {
+    if (!audioRef.current) return;
+    audioRef.current.currentTime = startTime;
+    audioRef.current.play();
+    setIsPlaying(true);
+  };
   const handleAnalyze = async () => {
     if (!file) return;
-    if (!apiKey.trim()) { setError("Please enter your Anthropic API key above."); return; }
+    if (!model.trim()) { setError("Please enter an Ollama model name above."); return; }
     setAnalyzing(true); setError(null); setResult(null); setStatus("");
-    try { const data = await analyzeWithClaude(file, apiKey.trim(), setStatus); setResult(data); }
+    try { const data = await analyzeWithOllama(file, model.trim(), setStatus); setResult(data); }
     catch (e) { setError(e.message || "Analysis failed"); }
     finally { setAnalyzing(false); setStatus(""); }
   };
@@ -388,7 +400,7 @@ export default function AudioAnalyzer() {
         </div>
       </div>
       <div style={{maxWidth:780,margin:"0 auto",display:"flex",flexDirection:"column",gap:18}}>
-        <ApiKeyInput apiKey={apiKey} onChange={setApiKey} />
+        <ModelInput model={model} onChange={setModel} />
         <div onDragOver={e=>{e.preventDefault();setDragOver(true);}} onDragLeave={()=>setDragOver(false)} onDrop={handleDrop} onClick={()=>fileInputRef.current?.click()}
           style={{border:`2px dashed ${dragOver?"#f472b6":file?"#a78bfa":"#1e293b"}`,borderRadius:20,padding:"34px 24px",textAlign:"center",cursor:"pointer",background:dragOver?"rgba(244,114,182,0.05)":"rgba(255,255,255,0.02)",transition:"all .2s"}}>
           <input ref={fileInputRef} type="file" accept="audio/*" style={{display:"none"}} onChange={e=>handleFile(e.target.files[0])} />
@@ -435,7 +447,7 @@ export default function AudioAnalyzer() {
             {result.sections?.length > 0 && (
               <div style={{background:"rgba(255,255,255,0.03)",border:"1px solid rgba(255,255,255,0.08)",borderRadius:20,padding:"22px",animation:"fadeUp .5s ease"}}>
                 <div style={{color:"#64748b",fontSize:11,letterSpacing:2,textTransform:"uppercase",marginBottom:16}}>Song Structure</div>
-                <SectionTimeline sections={result.sections} duration={duration} />
+                <SectionTimeline sections={result.sections} duration={duration} onSeek={handleSeek} />
               </div>
             )}
             {result.notes && (
